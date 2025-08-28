@@ -1,0 +1,167 @@
+name: Import Backlog issue
+
+on:
+  workflow_dispatch:
+    inputs:
+      backlog_url:
+        description: "Backlogの課題URL（例: https://yourspace.backlog.com/view/PROJ-123）"
+        required: true
+        type: string
+      copilot_bot_username:
+        description: "割り当てたいマシンユーザー（例: your-org-copilot-bot）。空欄なら割り当てなし"
+        required: false
+        type: string
+      labels:
+        description: "付与するラベル（カンマ区切り、例: backlog,triage）"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 入力検証
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.backlog_url }}"
+          if ! [[ "$URL" =~ ^https?://[^/]+\.backlog\.(com|jp)/view/[A-Za-z0-9_]+-[0-9]+ ]]; then
+            echo "サポートされていないBacklog URL形式です: $URL"
+            exit 1
+          fi
+
+      - name: URLからホストと課題キーを抽出
+        id: parse
+        run: |
+          set -euo pipefail
+          URL="${{ inputs.backlog_url }}"
+          HOST=$(echo "$URL" | sed -E 's|^https?://([^/]+)/.*|\1|')
+          KEY=$(echo "$URL" | sed -E 's|^https?://[^/]+/view/([A-Za-z0-9_]+-[0-9]+).*|\1|')
+          echo "host=$HOST" >> $GITHUB_OUTPUT
+          echo "key=$KEY" >> $GITHUB_OUTPUT
+
+      - name: Backlog課題を取得
+        id: fetch
+        env:
+          BACKLOG_API_KEY: ${{ secrets.BACKLOG_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BACKLOG_API_KEY:-}" ]; then
+            echo "secrets.BACKLOG_API_KEY を設定してください（Backlogの個人APIキー）"
+            exit 1
+          fi
+          HOST="${{ steps.parse.outputs.host }}"
+          KEY="${{ steps.parse.outputs.key }}"
+          curl -sS --fail "https://${HOST}/api/v2/issues/${KEY}?apiKey=${BACKLOG_API_KEY}" > issue.json
+          echo "json=issue.json" >> $GITHUB_OUTPUT
+
+      - name: GitHub Issue本文を組み立て
+        id: build
+        run: |
+          set -euo pipefail
+          J="issue.json"
+          KEY=$(jq -r .issueKey "$J" 2>/dev/null || echo "${{ steps.parse.outputs.key }}")
+          SUMMARY=$(jq -r '.summary' "$J")
+          DESC=$(jq -r '.description // ""' "$J")
+          PRIORITY=$(jq -r '.priority.name // empty' "$J")
+          STATUS=$(jq -r '.status.name // empty' "$J")
+          ASSIGNEE_BL=$(jq -r '.assignee.name // empty' "$J")
+          REPORTER=$(jq -r '.createdUser.name // empty' "$J")
+          DUE=$(jq -r '.dueDate // empty' "$J")
+          CAT=$(jq -r '(.category // []) | map(.name) | join(", ")' "$J")
+
+          TITLE="${KEY}: ${SUMMARY}"
+          printf '%s\n' "$TITLE" > title.txt
+
+          {
+            echo "Backlog: ${{ inputs.backlog_url }}"
+            echo
+            echo "概要"
+            echo "———"
+            echo "${SUMMARY}"
+            echo
+            if [ -n "$DESC" ]; then
+              echo "詳細"
+              echo "———"
+              echo "$DESC"
+              echo
+            fi
+            echo "メタ情報"
+            echo "———"
+            [ -n "$STATUS" ] && echo "- ステータス: $STATUS"
+            [ -n "$PRIORITY" ] && echo "- 優先度: $PRIORITY"
+            [ -n "$DUE" ] && echo "- 期限: $DUE"
+            [ -n "$CAT" ] && echo "- カテゴリ: $CAT"
+            [ -n "$ASSIGNEE_BL" ] && echo "- Backlog担当: $ASSIGNEE_BL"
+            [ -n "$REPORTER" ] && echo "- 起票者: $REPORTER"
+          } > body.md
+
+          LABELS_INPUT="${{ inputs.labels }}"
+          KEY_PREFIX=$(echo "$KEY" | sed -E 's/-[0-9]+$//')
+          EXTRA="source:backlog,project:${KEY_PREFIX}"
+          if [ -n "$LABELS_INPUT" ]; then
+            LABELS="${LABELS_INPUT},${EXTRA}"
+          else
+            LABELS="${EXTRA}"
+          fi
+          echo "labels=$(echo "$LABELS" | sed 's/[[:space:]]//g')" >> $GITHUB_OUTPUT
+
+      - name: Assigneeに指定可能か検証
+        id: assignee_check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          USER="${{ inputs.copilot_bot_username }}"
+          if [ -z "$USER" ]; then
+            echo "assignable=false" >> $GITHUB_OUTPUT
+            echo "reason=assignee not provided" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          # GitHub API: GET /repos/{owner}/{repo}/assignees/{assignee} は assignable なら 204、そうでなければ 404
+          CODE=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/assignees/${USER}")
+          if [ "$CODE" = "204" ]; then
+            echo "assignable=true" >> $GITHUB_OUTPUT
+            echo "user=$USER" >> $GITHUB_OUTPUT
+          else
+            echo "assignable=false" >> $GITHUB_OUTPUT
+            echo "reason=the user '${USER}' is not assignable to this repo (status ${CODE})" >> $GITHUB_OUTPUT
+          fi
+
+      - name: GitHub Issueを作成
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LABELS="${{ steps.build.outputs.labels }}"
+          TITLE=$(cat title.txt)
+          ARGS=(gh issue create --title "$TITLE" --body-file body.md --label "$LABELS")
+          if [ "${{ steps.assignee_check.outputs.assignable }}" = "true" ]; then
+            ARGS+=(--assignee "${{ steps.assignee_check.outputs.user }}")
+          fi
+          OUT=$("${ARGS[@]}" --json url,number,title,assignees)
+          echo "$OUT" | jq -r '.'
+          URL=$(echo "$OUT" | jq -r '.url')
+          echo "url=$URL" >> $GITHUB_OUTPUT
+
+          {
+            echo "Backlog由来のIssueを作成しました。"
+            echo "- URL: ${URL}"
+            echo "- ラベル: ${LABELS}"
+            if [ "${{ steps.assignee_check.outputs.assignable }}" = "true" ]; then
+              echo "- Assignee: ${{ steps.assignee_check.outputs.user }}"
+            else
+              echo "- Assignee: なし"
+              REASON="${{ steps.assignee_check.outputs.reason }}"
+              if [ -n "$REASON" ]; then
+                echo "  (注意) $REASON"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
